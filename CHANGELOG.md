@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Sidelight loads on omp 19.3 and needs it from now on (first ported to omp 19.2 by @weihong-xu-hpe in #7). omp 19.2 replaced its old terminal UI library (`@oh-my-pi/pi-tui` components and `@oh-my-pi/pi-tui/theme`) with a new reactive one, so the plugin failed to load with "imports `@oh-my-pi/pi-tui/theme`, which omp no longer provides". The reader now draws on omp's new UI and gets the mouse through it (omp 19.3 added mouse input for custom views). Every reader key, mouse action and feature works as before. The question box and the search field are Sidelight's own now: they keep the chat composer's default send, new-line, editing and undo keys, but not its kill ring (`Ctrl+Y`, `Alt+Y`), selection (`Shift`+arrows, `Super+A`) or page moves inside the box. Pasted text loses terminal escape codes and control characters. The answering spinner and shimmer follow omp's `tui.motion`, `tui.spinnerInterval` and `display.shimmer` settings, and links follow `tui.hyperlinks`.
 - Links in the reader open: click one, or press `l` on its line (with several, pick one by number). Web and mail links go to your default browser or mail app; other kinds are not opened.
