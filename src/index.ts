@@ -1,10 +1,15 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionContext, ExtensionRows } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { jsx, type KeyEvent, type PasteEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { activeTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
 import { openerCommand } from "./links";
-import { createReaderView } from "./reader";
+import { Reader } from "./reader";
 import { type OpenDoc, Runtime } from "./runtime";
+import { resolveMotion } from "./spinner";
 import { type DocMeta, SLUG } from "./store";
 import { loadTourState, saveTourState, TOUR_DOC, Tour } from "./tour";
 
@@ -140,6 +145,18 @@ export default function explain(pi: ExtensionAPI): void {
 		if (result.code !== 0) throw new Error(result.stderr.trim() || `${command} exited with code ${result.code}`);
 	};
 
+	/** omp's animation settings, read as the reader draws so a change in /settings applies at once. */
+	const motion = () => {
+		const scope = pi.pi.settings;
+		return resolveMotion(lookup("tui.motion")?.get(scope), lookup("tui.spinnerInterval")?.get(scope), lookup("display.shimmer")?.get(scope));
+	};
+
+	/** Whether the terminal draws OSC 8 links: `tui.hyperlinks` forces it on or off, `auto` asks the terminal. */
+	const hyperlinks = (): boolean => {
+		const mode = lookup("tui.hyperlinks")?.get(pi.pi.settings);
+		return mode === "always" || (mode !== "off" && activeTerminalDriver()?.capabilities.hyperlinks === true);
+	};
+
 	const openReader = async (ctx: ExtensionContext, meta: DocMeta, tour = false): Promise<void> => {
 		if (!ctx.hasUI || ctx.mode !== "tui") {
 			ctx.ui.notify("Sidelight needs the interactive terminal UI.", "warning");
@@ -157,21 +174,53 @@ export default function explain(pi: ExtensionAPI): void {
 		const offerTour = !tour && !loadTourState().offered;
 		if (offerTour) saveTourState({ offered: true });
 		let startTour = false;
-		await ctx.ui.custom<void>(
-			(ui, theme, _keybindings, done) =>
-				createReaderView(ui, theme, () => done(undefined), rt, doc, {
-					openUrl,
-					tour: tour ? new Tour() : undefined,
-					offerTour,
-					onStartTour: () => {
-						startTour = true;
-					},
-				}),
-			{
-				overlay: true,
-				fullscreen: true,
-			},
-		);
+		let reader: Reader | undefined;
+		let node: UiNode | undefined;
+		try {
+			await ctx.ui.custom<void>(
+				(ui, theme, _keybindings, done) => {
+					// Repaints come from this signal: the reader asks for one when its state changes.
+					const repaint = signal(0);
+					const view = new Reader({ size: ui.size, requestRender: () => repaint.set(repaint.peek() + 1) }, theme, () => done(undefined), rt, doc, {
+						openUrl,
+						motion,
+						hyperlinks,
+						tour: tour ? new Tour() : undefined,
+						offerTour,
+						onStartTour: () => {
+							startTour = true;
+						},
+					});
+					reader = view;
+					// A canvas of our own rather than a bare rows object: only a canvas with `onMouse` gets the mouse.
+					node = new UiNode("canvas", {
+						paint: (width: number) => {
+							repaint();
+							return view.render(width);
+						},
+						onKey: (key: KeyEvent) => {
+							if (key.kind !== "release") view.handleKey(key);
+							return true;
+						},
+						onPaste: (paste: PasteEvent) => {
+							view.handlePaste(paste.text);
+							return true;
+						},
+						onMouse: (event: MouseEvent) => {
+							view.handleMouse(event);
+							return true;
+						},
+					});
+					return node;
+				},
+				// Hover needs every pointer move, not only presses and drags.
+				{ overlay: true, fullscreen: true, mouse: "any" },
+			);
+		} finally {
+			reader?.dispose();
+			// Built outside the overlay's reactive scope, so nothing else retires it; retiring it releases the paint cache that holds the reader.
+			node?.dispose();
+		}
 		if (startTour) await openTour(ctx);
 	};
 
@@ -261,13 +310,20 @@ export default function explain(pi: ExtensionAPI): void {
 				details,
 			};
 		},
-		renderResult(result, _options, theme): ExtensionRows {
+		renderResult(result) {
 			const details = result.details as ExplainDetails | undefined;
-			if (!details) return { render: () => [` ${theme.fg("muted", "explain")}`] };
+			// One indented line of styled spans; the terminal and Tern both draw a text node.
+			if (!details) return jsx("text", { spans: [{ t: " explain", s: "muted" }] });
 			const change = details.version > 1 ? ` · ${details.changedBlocks} changed` : "";
-			const note = details.note ? theme.fg("muted", ` · ${details.note}`) : "";
-			const line = `${theme.fg("accent", "📖 ")}${theme.bold(details.title)}${theme.fg("muted", ` · v${details.version} · ${details.words} words${change}`)}${note}${theme.fg("dim", ` · /read or ${SHORTCUT}`)}`;
-			return { render: () => [` ${line}`] };
+			return jsx("text", {
+				spans: [
+					{ t: " 📖 ", s: "accent" },
+					{ t: details.title, s: "strong" },
+					{ t: ` · v${details.version} · ${details.words} words${change}`, s: "muted" },
+					...(details.note ? [{ t: ` · ${details.note}`, s: "muted" }] : []),
+					{ t: ` · /read or ${SHORTCUT}`, s: "dim" },
+				],
+			});
 		},
 	});
 

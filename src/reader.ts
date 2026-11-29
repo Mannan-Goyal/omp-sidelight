@@ -1,29 +1,20 @@
-import type { ExtensionRows, ExtensionTheme, ExtensionUiHost } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionTheme, ExtensionUiHost } from "@oh-my-pi/pi-coding-agent";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
-import { type KeyEvent, onCleanup, type PasteEvent, signal, UiNode, untrack } from "@oh-my-pi/pi-tui";
+import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
-import { decodeMouse } from "@oh-my-pi/pi-tui/driver/input/mouse";
-import { type Block as PaintBlock, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
-import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/render";
+import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { PRESETS, presetFor } from "./ask";
-import { keyIdOf, TextField } from "./field";
 import { TOUR_STEPS, type Tour, type TourEvent } from "./tour";
 import { type Block, displaySource, normalizeText, referenceDefinitions, renderSource, splitBlocks } from "./blocks";
 import { isOpenable, linkAt, linkSpans, pickLink } from "./links";
 import { clampView, jumpOrigin, revealCursor, SCROLL_MARGIN, type View, wheelView } from "./navigation";
 import type { OpenDoc, Runtime } from "./runtime";
 import { scrollThumb } from "./scrollbar";
+import { type Motion, repaintPeriod, spinnerFrame } from "./spinner";
 import type { Anchor, DocMeta, Thread } from "./store";
-
-/**
- * The spinner's tick period. `@oh-my-pi/pi-tui` exported this as `SPINNER_ADVANCE_MS` until it moved
- * to a shared spinner clock in 18.18; the period itself is unchanged, so define it here rather than
- * import a name depending on the host version (the package supports omp back to 18.11).
- */
-const SPINNER_ADVANCE_MS = 80;
+import { TextBox } from "./textbox";
 
 interface Row {
 	text: string;
@@ -50,12 +41,22 @@ type SideMode = "list" | "thread" | "compose" | "outline" | "help";
 export interface ReaderOptions {
 	/** Open a web or mail link in the system's default app; rejects when that fails. */
 	openUrl: (url: string) => Promise<void>;
+	/** omp's spinner period and shimmer, read when drawing. */
+	motion: () => Motion;
+	/** Whether rendered markdown wraps links in OSC 8 hyperlinks the terminal draws. */
+	hyperlinks: () => boolean;
 	/** Run the guided tour on this document. */
 	tour?: Tour;
 	/** Show the one-time card offering the tour. */
 	offerTour?: boolean;
 	/** Called when the user accepts the offer; the reader closes itself first. */
 	onStartTour?: () => void;
+}
+
+/** The question box and what Enter does with its text. */
+interface Composer {
+	box: TextBox;
+	onSubmit: (question: string) => void;
 }
 
 /** Every key, as `?` shows it. Kept next to the handlers so the two stay in step. */
@@ -151,10 +152,6 @@ function fit(text: string, width: number): string {
 	return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
 }
 
-function matchesKey(data: string, id: string): boolean {
-	return keyIdOf(data) === id;
-}
-
 /**
  * Background across a styled row. Rendered markdown closes styles with full
  * resets (`\x1b[0m`) as well as `\x1b[49m`, either of which would end the
@@ -165,12 +162,14 @@ function highlightRow(text: string, width: number, bg: (text: string) => string)
 	return bg(fit(text, width).replace(/\x1b\[(?:0|49)?m/g, reset => `${reset}${open}`));
 }
 
-export class Reader implements ExtensionRows {
-	readonly #ui: ExtensionUiHost;
+export class Reader {
+	readonly #ui: Pick<ExtensionUiHost, "requestRender" | "size">;
 	readonly #theme: ExtensionTheme;
 	readonly #done: () => void;
 	readonly #rt: Runtime;
 	readonly #unsubscribe: () => void;
+	readonly #motion: () => Motion;
+	readonly #hyperlinks: () => boolean;
 
 	#meta: DocMeta;
 	#version: number;
@@ -203,13 +202,15 @@ export class Reader implements ExtensionRows {
 	#stickBottom = true;
 	#draft: Anchor | null = null;
 	/** The question box: asking about a passage (compose) or following up in a thread. */
-	#composer: TextField | null = null;
+	#composer: Composer | null = null;
 	/** In a thread, Esc steps out of the box so j/k/p/y/r/x work; f, Enter or Tab steps back in. */
 	#browse = false;
-	#ticker: NodeJS.Timeout | undefined;
+	#ticker: ReturnType<typeof setInterval> | undefined;
+	/** Period the ticker was started with; 0 while it is stopped. */
+	#tickerPeriod = 0;
 	#sideHits: Array<{ row: number; index: number }> = [];
 
-	#search: TextField | null = null;
+	#search: TextBox | null = null;
 	#matches: number[] = [];
 	#matchIndex = -1;
 
@@ -223,11 +224,13 @@ export class Reader implements ExtensionRows {
 	readonly #onStartTour: (() => void) | undefined;
 	#helpReturn: SideMode = "list";
 
-	constructor(ui: ExtensionUiHost, theme: ExtensionTheme, done: () => void, rt: Runtime, doc: OpenDoc, options: ReaderOptions) {
+	constructor(ui: Pick<ExtensionUiHost, "requestRender" | "size">, theme: ExtensionTheme, done: () => void, rt: Runtime, doc: OpenDoc, options: ReaderOptions) {
 		this.#tour = options.tour;
 		this.#offer = options.offerTour === true && !options.tour;
 		this.#onStartTour = options.onStartTour;
 		this.#openUrl = options.openUrl;
+		this.#motion = options.motion;
+		this.#hyperlinks = options.hyperlinks;
 		this.#ui = ui;
 		this.#theme = theme;
 		this.#done = done;
@@ -314,8 +317,8 @@ export class Reader implements ExtensionRows {
 		const t = this.#theme;
 		switch (group) {
 			case "answering": {
-				const frames = this.#theme.symbols.spinnerFrames;
-				return t.fg("accent", frames[Math.floor(Date.now() / SPINNER_ADVANCE_MS) % frames.length] ?? "…");
+				const frames = t.symbols.spinnerFrames;
+				return t.fg("accent", frames[spinnerFrame(this.#motion().spinnerInterval, frames.length)] ?? "…");
 			}
 			case "new":
 				return t.bold(t.fg("accent", "✦"));
@@ -330,12 +333,13 @@ export class Reader implements ExtensionRows {
 
 	#layoutFor(width: number): Layout {
 		if (this.#layout?.width === width) return this.#layout;
+		const options = { theme: this.#theme, hyperlinks: this.#hyperlinks() };
 		const rows: Row[] = [];
 		const first: number[] = [];
 		const last: number[] = [];
 		for (const block of this.#blocks) {
 			if (!this.#shows(block)) continue;
-			const lines = renderMarkdown(renderSource(block, this.#definitions), width, { theme: this.#theme, hyperlinks: true });
+			const lines = renderMarkdown(renderSource(block, this.#definitions), width, options);
 			while (lines.length && !lines[0].replace(ANSI, "").trim()) lines.shift();
 			while (lines.length && !lines.at(-1)!.replace(ANSI, "").trim()) lines.pop();
 			if (!lines.length) lines.push("");
@@ -364,6 +368,7 @@ export class Reader implements ExtensionRows {
 		if (columns < SPLIT_MIN_WIDTH) return columns - 2;
 		return columns - Math.floor(columns * DOC_SHARE) - 1 - 2;
 	}
+
 	#contentWidth(docW: number): number {
 		return Math.max(20, docW - GUTTER - 1);
 	}
@@ -515,15 +520,8 @@ export class Reader implements ExtensionRows {
 	}
 
 	/** A multi-line question box: Enter sends, Shift+Enter (or Alt+Enter) starts a new line, like the chat composer. */
-	#newComposer(placeholder: string, onSubmit: (value: string) => void): TextField {
-		return new TextField({
-			multiline: true,
-			placeholder,
-			maxHeight: 8,
-			onSubmit: value => {
-				if (value.trim()) onSubmit(value);
-			},
-		});
+	#newComposer(placeholder: string, onSubmit: (value: string) => void): Composer {
+		return { box: new TextBox(visibleWidth, { multiline: true, maxRows: 8, placeholder }), onSubmit };
 	}
 
 	/** Keys go to the question box: asking about a passage, or a thread not in browse mode. */
@@ -548,7 +546,7 @@ export class Reader implements ExtensionRows {
 	#sendFollowUp(thread: Thread, question: string): void {
 		if (this.#rt.isRunning(thread.id)) {
 			// The box clears itself on Enter; put the question back so it is not lost.
-			this.#composer?.setText(question);
+			this.#composer?.box.setText(question);
 			this.#flash("Wait for this answer to finish (Esc, then c cancels it)");
 			return;
 		}
@@ -621,51 +619,50 @@ export class Reader implements ExtensionRows {
 
 	// ── input ───────────────────────────────────────────────────────────
 
-	handleInput(data: string): void {
-		if (data.startsWith("\x1b[<")) {
-			const event = decodeMouse(data);
-			if (event) this.handleMouse(event);
-			return;
-		}
+	/** A key the reader's view received; `text` is what a printable key types (`j`, `G`, `?`, a space). */
+	handleKey(key: KeyEvent): void {
+		const id = key.id;
+		const ch = key.text ?? "";
 		if (this.#search) {
-			this.#search.handleInput(data);
+			if (id === "escape") this.#search = null;
+			else if (this.#search.key(key) === "submit") this.#runSearch(this.#search.text);
 			this.#ui.requestRender();
 			return;
 		}
 		if (this.#linkPick) {
-			const { answered, href } = pickLink(this.#linkPick, data);
+			const { answered, href } = pickLink(this.#linkPick, ch);
 			this.#linkPick = null;
 			this.#ui.requestRender();
 			if (href) this.#openLink(href);
-			else if (answered) this.#flash(`No link ${data} here`);
+			else if (answered) this.#flash(`No link ${ch} here`);
 			// Esc only dismisses the question; any other key also does what it normally does.
-			if (answered || matchesKey(data, "escape")) return;
+			if (answered || id === "escape") return;
 		}
 		if (this.#offer) {
 			this.#offer = false;
-			if (matchesKey(data, "enter")) {
+			if (id === "enter") {
 				this.#close();
 				this.#onStartTour?.();
 				return;
 			}
 			this.#ui.requestRender();
 			// Esc only dismisses the card; any other key also does what it normally does.
-			if (matchesKey(data, "escape")) return;
+			if (id === "escape") return;
 		}
 		if (this.#composerActive() && this.#composer) {
-			this.#handleComposerKey(this.#composer, data);
+			this.#handleComposerKey(this.#composer, key);
 			this.#ui.requestRender();
 			return;
 		}
-		if (matchesKey(data, "tab")) {
+		if (id === "tab") {
 			this.#focus = this.#focus === "doc" ? "side" : "doc";
 			// Coming back to a thread puts you straight into its follow-up box.
 			if (this.#focus === "side") this.#browse = false;
-		} else if (data === "z") {
+		} else if (ch === "z") {
 			if (this.#ui.size().columns < SPLIT_MIN_WIDTH) this.#flash("Already showing one pane at full width");
 			else this.#zoom = !this.#zoom;
 			this.#tourHit("zoom");
-		} else if (data === "?") {
+		} else if (ch === "?") {
 			if (this.#sideMode === "help") this.#sideMode = this.#helpReturn;
 			else {
 				this.#helpReturn = this.#sideMode;
@@ -674,90 +671,98 @@ export class Reader implements ExtensionRows {
 				this.#sideScroll = 0;
 				this.#tourHit("help");
 			}
-		} else if (data === "q") {
+		} else if (ch === "q") {
 			this.#close();
 			return;
 		} else if (this.#focus === "doc") {
-			if (this.#handleDocKey(data)) return;
+			if (this.#handleDocKey(id, ch)) return;
 		} else {
-			if (this.#handleSideKey(data)) return;
+			if (this.#handleSideKey(id, ch)) return;
 		}
 		this.#ui.requestRender();
 	}
 
-	#handleComposerKey(composer: TextField, data: string): void {
-		const empty = composer.getText() === "";
-		if (matchesKey(data, "escape")) {
+	/** Bracketed paste: into the search field or the question box when one takes keys. */
+	handlePaste(text: string): void {
+		if (this.#search) this.#search.paste(text);
+		else if (this.#composerActive() && this.#composer) this.#composer.box.paste(text);
+		else return;
+		this.#ui.requestRender();
+	}
+
+	#handleComposerKey(composer: Composer, key: KeyEvent): void {
+		const id = key.id;
+		const ch = key.text ?? "";
+		const empty = composer.box.text === "";
+		if (id === "escape") {
 			// Asking: Esc abandons the question. In a thread: Esc steps out of the box, into browse mode.
 			if (this.#sideMode === "compose") this.#cancelCompose();
 			else {
 				this.#browse = true;
 				this.#tourHit("browse");
 			}
-		} else if (matchesKey(data, "tab")) {
+		} else if (id === "tab") {
 			this.#focus = "doc";
-		} else if (this.#sideMode === "compose" && empty && PRESETS.some(p => p.key === data)) {
-			this.#quickAsk(data);
-		} else if (this.#sideMode === "thread" && (matchesKey(data, "pageUp") || matchesKey(data, "pageDown"))) {
+		} else if (this.#sideMode === "compose" && empty && PRESETS.some(p => p.key === ch)) {
+			this.#quickAsk(ch);
+		} else if (this.#sideMode === "thread" && (id === "pageUp" || id === "pageDown")) {
 			const page = this.#bodyHeight() - 4;
-			this.#scrollSide(matchesKey(data, "pageUp") ? -page : page);
-		} else {
-			composer.handleInput(data);
+			this.#scrollSide(id === "pageUp" ? -page : page);
+		} else if (composer.box.key(key) === "submit") {
+			// Like the chat composer, the box clears itself when it sends.
+			const question = composer.box.text;
+			if (!question.trim()) return;
+			composer.box.setText("");
+			composer.onSubmit(question);
 		}
 	}
 
 	/** Returns true when the reader closed. */
-	#handleDocKey(data: string): boolean {
+	#handleDocKey(id: string, ch: string): boolean {
 		const body = this.#bodyHeight();
 		const rows = this.#layout?.rows.length ?? 0;
 		const move = (to: number): void => {
 			this.#cursor = to;
 			this.#reveal(body);
 		};
-		if (data === "j" || matchesKey(data, "down")) move(this.#cursor + 1);
-		else if (data === "k" || matchesKey(data, "up")) move(this.#cursor - 1);
-		else if (data === " " || matchesKey(data, "pageDown")) move(this.#cursor + body - 2);
-		else if (data === "b" || matchesKey(data, "pageUp")) move(this.#cursor - body + 2);
-		else if (data === "g" || matchesKey(data, "home")) move(0);
-		else if (data === "G" || matchesKey(data, "end")) move(rows - 1);
-		else if (data === "]" || data === "[") {
-			this.#jumpBlock(data === "]" ? 1 : -1, () => true, "block");
+		if (ch === "j" || id === "down") move(this.#cursor + 1);
+		else if (ch === "k" || id === "up") move(this.#cursor - 1);
+		else if (ch === " " || id === "pageDown") move(this.#cursor + body - 2);
+		else if (ch === "b" || id === "pageUp") move(this.#cursor - body + 2);
+		else if (ch === "g" || id === "home") move(0);
+		else if (ch === "G" || id === "end") move(rows - 1);
+		else if (ch === "]" || ch === "[") {
+			this.#jumpBlock(ch === "]" ? 1 : -1, () => true, "block");
 			this.#tourHit("block");
-		} else if (data === "}" || data === "{") {
-			this.#jumpBlock(data === "}" ? 1 : -1, b => b.kind === "heading", "section");
+		} else if (ch === "}" || ch === "{") {
+			this.#jumpBlock(ch === "}" ? 1 : -1, b => b.kind === "heading", "section");
 			this.#tourHit("section");
 		}
-		else if (data === "d") this.#jumpBlock(1, b => this.#changed.has(b.index), "change");
-		else if (data === "D") this.#jumpBlock(-1, b => this.#changed.has(b.index), "change");
-		else if (data === "t" || data === "T") this.#jumpThread(data === "t" ? 1 : -1);
-		else if (data === "v") this.#selAnchor = this.#selAnchor === null ? this.#cursor : null;
-		else if (data === "V") this.#selectBlock();
-		else if (data === "a" || matchesKey(data, "enter")) this.#startAsk();
-		else if (PRESETS.some(p => p.key === data)) this.#quickAsk(data);
-		else if (data === "y") {
+		else if (ch === "d") this.#jumpBlock(1, b => this.#changed.has(b.index), "change");
+		else if (ch === "D") this.#jumpBlock(-1, b => this.#changed.has(b.index), "change");
+		else if (ch === "t" || ch === "T") this.#jumpThread(ch === "t" ? 1 : -1);
+		else if (ch === "v") this.#selAnchor = this.#selAnchor === null ? this.#cursor : null;
+		else if (ch === "V") this.#selectBlock();
+		else if (ch === "a" || id === "enter") this.#startAsk();
+		else if (PRESETS.some(p => p.key === ch)) this.#quickAsk(ch);
+		else if (ch === "y") {
 			const span = this.#selection();
 			const anchor = span ? this.#anchorFor(span) : null;
 			if (anchor) this.#copy(anchor.quote, "passage");
-		} else if (data === "l") this.#openLinkHere();
-		else if (data === "o") {
+		} else if (ch === "l") this.#openLinkHere();
+		else if (ch === "o") {
 			this.#sideMode = this.#sideMode === "outline" ? "list" : "outline";
 			this.#focus = "side";
 			if (this.#sideMode === "outline") this.#tourHit("outline");
-		} else if (data === "/") {
-			this.#search = new TextField({
-				multiline: false,
-				onSubmit: value => this.#runSearch(value),
-				onEscape: () => {
-					this.#search = null;
-				},
-			});
-		} else if (data === "n" && this.#matches.length) {
+		} else if (ch === "/") {
+			this.#search = new TextBox(visibleWidth, { multiline: false, maxRows: 1 });
+		} else if (ch === "n" && this.#matches.length) {
 			this.#matchIndex = (this.#matchIndex + 1) % this.#matches.length;
 			this.#gotoMatch();
-		} else if (data === "N" && this.#matches.length) {
+		} else if (ch === "N" && this.#matches.length) {
 			this.#matchIndex = (this.#matchIndex - 1 + this.#matches.length) % this.#matches.length;
 			this.#gotoMatch();
-		} else if (matchesKey(data, "escape")) {
+		} else if (id === "escape") {
 			if (this.#selAnchor !== null) this.#selAnchor = null;
 			else if (this.#matches.length) this.#matches = [];
 			else {
@@ -793,11 +798,11 @@ export class Reader implements ExtensionRows {
 	}
 
 	/** Returns true when the reader closed. */
-	#handleSideKey(data: string): boolean {
-		const escape = matchesKey(data, "escape");
+	#handleSideKey(id: string, ch: string): boolean {
+		const escape = id === "escape";
 		if (this.#sideMode === "help") {
-			if (data === "j" || matchesKey(data, "down")) this.#sideScroll++;
-			else if (data === "k" || matchesKey(data, "up")) this.#sideScroll = Math.max(0, this.#sideScroll - 1);
+			if (ch === "j" || id === "down") this.#sideScroll++;
+			else if (ch === "k" || id === "up") this.#sideScroll = Math.max(0, this.#sideScroll - 1);
 			else if (escape) {
 				this.#sideMode = this.#helpReturn;
 				this.#stickBottom = true;
@@ -806,12 +811,12 @@ export class Reader implements ExtensionRows {
 		}
 		if (this.#sideMode === "outline") {
 			const heads = this.#blocks.filter(b => b.kind === "heading");
-			if (data === "j" || matchesKey(data, "down")) this.#outlineIndex = Math.min(heads.length - 1, this.#outlineIndex + 1);
-			else if (data === "k" || matchesKey(data, "up")) this.#outlineIndex = Math.max(0, this.#outlineIndex - 1);
-			else if (matchesKey(data, "enter") && heads[this.#outlineIndex]) {
+			if (ch === "j" || id === "down") this.#outlineIndex = Math.min(heads.length - 1, this.#outlineIndex + 1);
+			else if (ch === "k" || id === "up") this.#outlineIndex = Math.max(0, this.#outlineIndex - 1);
+			else if (id === "enter" && heads[this.#outlineIndex]) {
 				this.#jumpToBlock(heads[this.#outlineIndex].index);
 				this.#focus = "doc";
-			} else if (escape || data === "o") {
+			} else if (escape || ch === "o") {
 				this.#sideMode = this.#threadId ? "thread" : "list";
 				this.#focus = "doc";
 			}
@@ -819,13 +824,13 @@ export class Reader implements ExtensionRows {
 		}
 		if (this.#sideMode === "list") {
 			const items = this.#orderedThreads();
-			if (data === "j" || matchesKey(data, "down")) this.#listIndex = Math.min(items.length - 1, this.#listIndex + 1);
-			else if (data === "k" || matchesKey(data, "up")) this.#listIndex = Math.max(0, this.#listIndex - 1);
-			else if (matchesKey(data, "enter") && items[this.#listIndex]) this.#openThread(items[this.#listIndex].thread);
-			else if (data === "r" && items[this.#listIndex]) {
+			if (ch === "j" || id === "down") this.#listIndex = Math.min(items.length - 1, this.#listIndex + 1);
+			else if (ch === "k" || id === "up") this.#listIndex = Math.max(0, this.#listIndex - 1);
+			else if (id === "enter" && items[this.#listIndex]) this.#openThread(items[this.#listIndex].thread);
+			else if (ch === "r" && items[this.#listIndex]) {
 				const { thread } = items[this.#listIndex];
 				this.#rt.setResolved(this.#meta.slug, thread, !thread.resolved);
-			} else if (data === "x" && items[this.#listIndex]) this.#deleteThread(items[this.#listIndex].thread);
+			} else if (ch === "x" && items[this.#listIndex]) this.#deleteThread(items[this.#listIndex].thread);
 			else if (escape) this.#focus = "doc";
 			return false;
 		}
@@ -836,20 +841,20 @@ export class Reader implements ExtensionRows {
 				return false;
 			}
 			const page = this.#bodyHeight() - 4;
-			if (data === "j" || matchesKey(data, "down")) this.#scrollSide(1);
-			else if (data === "k" || matchesKey(data, "up")) this.#scrollSide(-1);
-			else if (data === " " || matchesKey(data, "pageDown")) this.#scrollSide(page);
-			else if (data === "b" || matchesKey(data, "pageUp")) this.#scrollSide(-page);
-			else if (data === "f" || data === "i" || matchesKey(data, "enter")) this.#browse = false;
-			else if (data === "p") this.#sendToChat(thread);
-			else if (data === "y") {
+			if (ch === "j" || id === "down") this.#scrollSide(1);
+			else if (ch === "k" || id === "up") this.#scrollSide(-1);
+			else if (ch === " " || id === "pageDown") this.#scrollSide(page);
+			else if (ch === "b" || id === "pageUp") this.#scrollSide(-page);
+			else if (ch === "f" || ch === "i" || id === "enter") this.#browse = false;
+			else if (ch === "p") this.#sendToChat(thread);
+			else if (ch === "y") {
 				const last = [...thread.turns].reverse().find(t => t.a.trim());
 				if (last) this.#copy(last.a, "answer");
-			} else if (data === "r") {
+			} else if (ch === "r") {
 				this.#rt.setResolved(this.#meta.slug, thread, !thread.resolved);
 				this.#flash(thread.resolved ? "Resolved" : "Reopened");
-			} else if (data === "x") this.#deleteThread(thread);
-			else if (data === "c") this.#flash(this.#rt.cancel(thread.id) ? "Cancelled" : "Nothing running in this thread");
+			} else if (ch === "x") this.#deleteThread(thread);
+			else if (ch === "c") this.#flash(this.#rt.cancel(thread.id) ? "Cancelled" : "Nothing running in this thread");
 			else if (escape) {
 				// The answer keeps streaming in the background; the list shows it under "Answering".
 				this.#sideMode = "list";
@@ -913,15 +918,16 @@ export class Reader implements ExtensionRows {
 		});
 	}
 
+	/** A pointer report over the view, in zero-based cells from its top-left corner. */
 	handleMouse(event: MouseEvent): void {
 		const { split, docW, body } = this.#size(this.#ui.size().columns);
 		const inBody = event.row >= 1 && event.row <= body;
 		const onDoc = split ? event.col < docW : this.#focus === "doc";
 		const docRow = this.#scroll + event.row - 1;
 		const layout = this.#layout;
-		const wheel = event.button === "wheel-up" ? -1 : event.button === "wheel-down" ? 1 : null;
+		const wheel = event.button === "wheel-up" ? -1 : event.button === "wheel-down" ? 1 : 0;
 
-		if (wheel !== null) {
+		if (wheel !== 0) {
 			if (onDoc) {
 				const selecting = this.#selAnchor !== null || this.#dragging;
 				this.#setView(wheelView(this.#view(), wheel * WHEEL_STEP, layout?.rows.length ?? 0, body, selecting));
@@ -957,7 +963,7 @@ export class Reader implements ExtensionRows {
 					if (head) this.#jumpToBlock(head.index);
 				}
 			}
-		} else if (event.action === "drag" || event.action === "move") {
+		} else if (event.action === "move" || event.action === "drag") {
 			const dragging = event.action === "drag" && event.button === "left";
 			if (dragging && this.#dragging && layout) {
 				if (event.row < 1) this.#scroll = Math.max(0, this.#scroll - 1);
@@ -1009,10 +1015,12 @@ export class Reader implements ExtensionRows {
 	/** Keep spinners moving while any answer streams. */
 	#tick(): void {
 		const running = this.#threads().some(thread => this.#rt.isRunning(thread.id));
-		if (running && !this.#ticker) this.#ticker = setInterval(() => this.#ui.requestRender(), SPINNER_ADVANCE_MS);
-		else if (!running && this.#ticker) {
+		// Still spinners without a shimmer need no repaints; a changed period restarts the ticker.
+		const period = running ? repaintPeriod(this.#motion()) : 0;
+		if (period !== this.#tickerPeriod) {
 			clearInterval(this.#ticker);
-			this.#ticker = undefined;
+			this.#ticker = period > 0 ? setInterval(() => this.#ui.requestRender(), period) : undefined;
+			this.#tickerPeriod = period;
 		}
 		// Tour steps that are states rather than single keys.
 		if (this.#selAnchor !== null && this.#selAnchor !== this.#cursor) this.#tourHit("select");
@@ -1037,7 +1045,10 @@ export class Reader implements ExtensionRows {
 
 	#renderBottom(width: number): string {
 		const t = this.#theme;
-		if (this.#search) return fit(`${t.fg("accent", "/")}${this.#search.render(width - 1, t)[0] ?? ""}`, width);
+		if (this.#search) {
+			const field = this.#search.render(width - 1, { caret: s => t.inverse(s), dim: s => t.fg("dim", s) })[0] ?? "";
+			return fit(`${t.fg("accent", "/")}${field}`, width);
+		}
 		if (this.#linkPick) {
 			const links = this.#linkPick.map((href, i) => `${t.fg("accent", String(i + 1))} ${href.replace(/^https?:\/\//, "")}`).join(t.fg("dim", " · "));
 			return fit(` ${t.fg("text", "Open which link?")} ${links}${t.fg("dim", " · Esc cancel")}`, width);
@@ -1131,11 +1142,20 @@ export class Reader implements ExtensionRows {
 		if (!composer) return [];
 		const t = this.#theme;
 		const active = this.#composerActive();
-		composer.focused = active;
 		const hint = active
 			? []
 			: [t.fg("dim", this.#focus === "side" ? "f or Enter to type a follow-up" : "Tab to type a follow-up")];
-		return [...hint, ...composer.render(width, t)];
+		// A rounded frame like the chat composer's; the caret shows only while the box takes keys.
+		const box = t.symbols.box;
+		const border = (text: string): string => t.fg(active ? "borderAccent" : "borderMuted", text);
+		const inner = Math.max(2, width - 4);
+		const rows = composer.box.render(inner, { caret: active ? s => t.inverse(s) : undefined, dim: s => t.fg("dim", s) });
+		return [
+			...hint,
+			border(`${box.topLeft}${box.horizontal.repeat(inner + 2)}${box.topRight}`),
+			...rows.map(row => `${border(box.vertical)} ${row} ${border(box.vertical)}`),
+			border(`${box.bottomLeft}${box.horizontal.repeat(inner + 2)}${box.bottomRight}`),
+		];
 	}
 
 	#heading(text: string): string {
@@ -1278,24 +1298,28 @@ export class Reader implements ExtensionRows {
 		if (!span) lines.push(t.fg("warning", "△ This passage changed; the thread is outdated."));
 		else if (thread.resolved) lines.push(t.fg("success", "✓ Resolved"));
 		lines.push("", ...this.#quoteBox(thread.anchor.quote, width), "");
+		const hyperlinks = this.#hyperlinks();
 		thread.turns.forEach((turn, index) => {
 			// Your question in the same filled bubble the main chat uses; the answer as plain text below it.
 			const qKey = `q:${thread.id}:${index}:${width}`;
 			let bubble = this.#answerCache.get(qKey);
 			if (!bubble) {
-				const rendered = renderMarkdown(turn.q, width, { theme: t, paddingX: 1, paddingY: 1, hyperlinks: true });
-				bubble = rendered.map(row => highlightRow(row, width, s => t.bg("userMessageBg", s)));
+				// Like omp's own bubble: a theme that leaves the prose colour at the terminal default gets its contrast colour on the fill.
+				const prose = (s: string): string => (t.has("userMessageText") ? s : t.fgResolved("userMessageText", s));
+				bubble = renderMarkdown(turn.q, width, { theme: t, hyperlinks, paddingX: 1, paddingY: 1, textStyle: "userMessageText" }).map(row =>
+					highlightRow(row, width, s => t.bg("userMessageBg", prose(s))),
+				);
 				this.#answerCache.set(qKey, bubble);
 			}
 			lines.push(...bubble, "");
 			const key = `${thread.id}:${index}:${turn.a.length}:${width}`;
 			let answer = this.#answerCache.get(key);
 			if (!answer && turn.a) {
-				answer = renderMarkdown(turn.a, width, { theme: t, hyperlinks: true });
+				answer = renderMarkdown(turn.a, width, { theme: t, hyperlinks });
 				this.#answerCache.set(key, answer);
 			}
 			if (answer) lines.push(...answer);
-			if (turn.status === "running") lines.push(this.#workingLine());
+			if (turn.status === "running") lines.push(...this.#working());
 			else if (turn.status === "cancelled") lines.push(t.fg("dim", "(cancelled)"));
 			else if (turn.status === "interrupted") lines.push(t.fg("warning", "(interrupted before it finished)"));
 			else if (turn.status === "error") lines.push(...wrap(t.fg("error", `Error: ${turn.error ?? "unknown"}`), width));
@@ -1305,22 +1329,20 @@ export class Reader implements ExtensionRows {
 		return lines.map(line => truncate(line, width));
 	}
 
-	/** omp's own working indicator (spinner + shimmering "Working…"). */
-	#workingLine(): string {
+	/** omp's working indicator: its spinner, then "Working…" shimmering as omp's own does. */
+	#working(): string[] {
 		const t = this.#theme;
+		const motion = this.#motion();
 		const frames = t.symbols.spinnerFrames;
-		const spinner = frames[Math.floor(Date.now() / SPINNER_ADVANCE_MS) % frames.length] ?? "…";
-		const label = shimmerText(WORKING_MESSAGE, Date.now(), "classic", {
-			low: text => t.fg("dim", text),
-			mid: text => t.fg("muted", text),
-			high: text => t.bold(t.fg("accent", text)),
-		});
-		return `${t.fg("accent", spinner)} ${label}`;
-	}
-
-	invalidate(): void {
-		this.#layout = undefined;
-		this.#answerCache.clear();
+		const spinner = t.fg("accent", frames[spinnerFrame(motion.spinnerInterval, frames.length)] ?? "");
+		const message = motion.shimmer
+			? shimmerText(WORKING_MESSAGE, Date.now(), motion.shimmer, {
+					low: s => t.fg("dim", s),
+					mid: s => t.fg("muted", s),
+					high: s => t.bold(t.fg("accent", s)),
+				})
+			: t.fg("muted", WORKING_MESSAGE);
+		return ["", ` ${spinner} ${message}`];
 	}
 
 	dispose(): void {
@@ -1328,71 +1350,4 @@ export class Reader implements ExtensionRows {
 		clearInterval(this.#ticker);
 		this.#rt.readerOpen = false;
 	}
-}
-
-const READER_ROLE = "sidelight.reader";
-
-interface ReaderCanvasTerm {
-	readonly reader: Reader;
-	readonly rev: () => number;
-}
-
-const readerTerms = new WeakMap<UiNode, ReaderCanvasTerm>();
-
-defineRolePainter("canvas", READER_ROLE, (node, cx): PaintBlock => {
-	const term = readerTerms.get(node);
-	if (!term) return { rows: [] };
-	term.rev();
-	const rows = term.reader.render(cx.width).map(row => truncate(row, cx.width, ""));
-	return { rows, hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }] };
-});
-
-defineRoleWidget("canvas", READER_ROLE, {
-	mouse(node, mouse) {
-		const term = readerTerms.get(node);
-		if (!term) return false;
-		term.reader.handleMouse(mouse);
-		return true;
-	},
-});
-
-/** Mount a {@link Reader} as a pi-tui `canvas` node so keyboard, paste, and mouse events all reach it. */
-export function createReaderView(
-	ui: ExtensionUiHost,
-	theme: ExtensionTheme,
-	done: () => void,
-	rt: Runtime,
-	doc: OpenDoc,
-	options: ReaderOptions,
-): UiNode {
-	const rev = signal(0);
-	const bump = () => {
-		rev.set(untrack(rev) + 1);
-		ui.requestRender();
-	};
-	const host: ExtensionUiHost = {
-		requestRender: bump,
-		size: () => ui.size(),
-		suspend: run => ui.suspend(run),
-	};
-	const reader = new Reader(host, theme, done, rt, doc, options);
-	onCleanup(() => reader.dispose());
-	const node = new UiNode("canvas", {
-		role: READER_ROLE,
-		paint: (width: number) => {
-			rev();
-			return reader.render(width);
-		},
-		onKey: (key: KeyEvent) => {
-			if (key.kind === "release") return false;
-			reader.handleInput(key.raw);
-			return true;
-		},
-		onPaste: (paste: PasteEvent) => {
-			reader.handleInput(`\x1b[200~${paste.text}\x1b[201~`);
-			return true;
-		},
-	});
-	readerTerms.set(node, { reader, rev });
-	return node;
 }

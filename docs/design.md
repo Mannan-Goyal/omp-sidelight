@@ -33,15 +33,15 @@ you ── /read or ctrl+n ──▶ full-screen reader (alt screen, like less/v
 | Feature | Why | Source of the idea |
 |---|---|---|
 | **File-backed docs** the agent edits surgically, published as versions | Targeted edits instead of regenerating; rereading regenerated prose is low-value | ChatGPT Canvas, Claude artifacts |
-| **Rendered markdown** (tables, code, mermaid as ASCII) using chat's own renderer | Same look as chat; raw markdown tables are hard to read | omp `Markdown` + `getMarkdownTheme()` |
+| **Rendered markdown** (tables, code, mermaid as ASCII) using chat's own renderer | Same look as chat; raw markdown tables are hard to read | omp's `renderMarkdown` (`@oh-my-pi/pi-tui`) with the theme omp hands the view |
 | **Full-screen in place**, one key to open and close | No windows to manage; transcript untouched underneath | `less`/`vim` alternate screen |
 | **Keyboard selection** (`j/k`, `v`, `V`, `{ }`, `[ ]`, `/`) | Selection is the input for everything else; vim/less vocabulary is already known | Vim visual mode, less |
 | **Mouse as accelerator**: hover highlight, click, drag-select, wheel | You asked for hover; works by default in a full-screen overlay | xterm SGR mouse (`?1003h`) |
 | **Quote → ask** in a side thread, seeded with the passage | Questions about a specific passage are where understanding happens | Readwise Ghostreader; self-explanation research (g = 0.55) |
 | **Quick asks** `1`–`6`: simpler, why, example, define, how it connects, intuitive | One key for the questions you ask most | Readwise presets |
 | **Threads per passage**, grouped into Answering / New answers / Open / Resolved / Passage changed, with follow-ups and resolve | Questions stay attached to what they are about; the group says what needs you | Google Docs, GitHub review threads |
-| **Chat-style thread**: your question in the chat's filled user bubble, the answer as plain text, omp's own "Working…" loader while it streams | Looks and reads like the main chat, so who said what is obvious | omp `Loader`, `userMessageBg` |
-| **Always-ready follow-up box**, multi-line (Shift+Enter), pinned at the bottom of a thread | Follow-ups are the common next step; no extra key to start one | omp chat composer (`Editor`) |
+| **Chat-style thread**: your question in the chat's filled user bubble, the answer as plain text, omp's own "Working…" spinner and shimmer while it streams | Looks and reads like the main chat, so who said what is obvious | omp's spinner frames, `tui.motion` and `display.shimmer` settings, `userMessageBg` |
+| **Always-ready follow-up box**, multi-line (Shift+Enter), pinned at the bottom of a thread | Follow-ups are the common next step; no extra key to start one | omp chat composer (same send/new-line and editing keys) |
 | **Anchors that survive edits**; moved text retargets, changed text shows as *outdated* | Revisions should not orphan your questions | Hypothesis, W3C TextQuoteSelector, GitHub "outdated" |
 | **Change markers since you last read** + jump to next change | You only reread what changed | Canvas change tracking, VS Code files-changed |
 | **Outline** with "you are here" | Headings improve recall; jumping beats scrolling | NotebookLM guide, headings research |
