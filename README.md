@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/omp-sidelight"><img src="https://img.shields.io/npm/v/omp-sidelight?color=cb3837" alt="npm"></a>
   <a href="https://github.com/Mannan-Goyal/omp-sidelight/actions/workflows/test.yml"><img src="https://github.com/Mannan-Goyal/omp-sidelight/actions/workflows/test.yml/badge.svg" alt="tests"></a>
-  <a href="https://github.com/can1357/oh-my-pi"><img src="https://img.shields.io/badge/omp-%E2%89%A518.11-5865F2" alt="omp 18.11 or newer"></a>
+  <a href="https://github.com/can1357/oh-my-pi"><img src="https://img.shields.io/badge/omp-%E2%89%A519.3-5865F2" alt="omp 19.3 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT"></a>
 </p>
 
@@ -22,7 +22,7 @@ When your agent explains something big, you get a wall of text in a scrolling ch
 
 ## Install
 
-You need omp 18.11 or newer.
+You need omp 19.3 or newer.
 
 ```sh
 omp plugin install omp-sidelight
@@ -144,7 +144,7 @@ The same icon marks the passage in the document's left margin.
 
 ## Requirements and limits
 
-- omp 18.11 or newer, in the interactive terminal UI.
+- omp 19.3 or newer, in the interactive terminal UI.
 - Below 110 columns the reader shows one pane at a time; `Tab` switches between them.
 
 ## How it works
